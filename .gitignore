@@ -1,0 +1,10 @@
+node_modules/
+*.log
+.DS_Store
+
+.env
+*.env
+!.env.example
+
+# Sensitive Facebook session cookies - NEVER commit
+server/cookies/
