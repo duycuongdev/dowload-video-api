@@ -173,11 +173,19 @@ app.post('/api/video-info', infoLimiter, async (req, res) => {
   }
 
   try {
-    const info = platform.engine === 'tikwm'
-      ? await fetchTikwmInfo(url)
-      : platform.engine === 'douyin'
-        ? await getDouyinInfo(url)
-        : await getYtdlpInfo(url);
+    let info;
+    if (platform.engine === 'tikwm') {
+      try {
+        info = await fetchTikwmInfo(url);
+      } catch (tikwmError) {
+        console.warn(`tikwm failed (${tikwmError.message}), falling back to yt-dlp for TikTok`);
+        info = await getYtdlpInfo(url);
+      }
+    } else if (platform.engine === 'douyin') {
+      info = await getDouyinInfo(url);
+    } else {
+      info = await getYtdlpInfo(url);
+    }
     res.json({ success: true, data: { ...info, platform: platform.id } });
   } catch (error) {
     console.error(`Error fetching ${platform.id} video info:`, error.message);
@@ -305,8 +313,8 @@ app.get('/api/download-ytdlp', downloadLimiter, async (req, res) => {
   const { url, selector, filename, job: jobId, expected } = req.query;
 
   const platform = typeof url === 'string' ? detectPlatform(url) : null;
-  if (!platform || platform.engine !== 'ytdlp') {
-    return res.status(400).json({ error: 'A supported YouTube/Facebook/Instagram URL is required' });
+  if (!platform || (platform.engine !== 'ytdlp' && platform.id !== 'tiktok')) {
+    return res.status(400).json({ error: 'A supported video URL is required' });
   }
   if (typeof selector !== 'string' || !selector || selector.length > 200 || selector.startsWith('-')) {
     return res.status(400).json({ error: 'A valid format selector is required' });
