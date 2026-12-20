@@ -85,9 +85,9 @@ app.get('/api/health', (_req, res) => {
 
 const MAX_VIDEO_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB limit (safe for Render Free)
 const SHARPEN_PRESETS = {
-  '1080p': { maxEdge: 1920, unsharp: '3:3:0.65:3:3:0.0', crf: '22' },
-  '2k': { maxEdge: 2560, unsharp: '3:3:0.85:3:3:0.0', crf: '23' },
-  '4k': { maxEdge: 3840, unsharp: '3:3:1.0:3:3:0.0', crf: '24' },
+  '1080p': { maxEdge: 1920, unsharp: '5:5:0.75:5:5:0.0', crf: '20' },
+  '2k': { maxEdge: 2560, unsharp: '5:5:1.0:5:5:0.0', crf: '21' },
+  '4k': { maxEdge: 3840, unsharp: '5:5:1.25:5:5:0.0', crf: '22' },
 };
 
 const upload = multer({
@@ -114,11 +114,8 @@ const upload = multer({
 function runFfmpegSharpen(inputPath, outputPath, preset, onSpawn) {
   return new Promise((resolve, reject) => {
     const bin = ffmpegPath || 'ffmpeg';
-    const scaleAlgo = IS_PROD ? 'bicubic' : 'lanczos';
     // Keep orientation and aspect ratio; never downscale; always produce even dimensions for H.264 yuv420p
-    const filter = `scale='if(gte(iw,ih),max(iw,${preset.maxEdge}),-2)':'if(gte(iw,ih),-2,max(ih,${preset.maxEdge}))':flags=${scaleAlgo},scale=trunc(iw/2)*2:trunc(ih/2)*2,unsharp=${preset.unsharp}`;
-    const ext = path.extname(inputPath).toLowerCase();
-    const canCopyAudio = ext === '.mp4' || ext === '.m4v' || ext === '.mov';
+    const filter = `scale='if(gte(iw,ih),max(iw,${preset.maxEdge}),-2)':'if(gte(iw,ih),-2,max(ih,${preset.maxEdge}))':flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2,unsharp=${preset.unsharp}`;
     const args = [
       '-y',
       '-i', inputPath,
@@ -129,7 +126,8 @@ function runFfmpegSharpen(inputPath, outputPath, preset, onSpawn) {
       '-crf', preset.crf,
       '-pix_fmt', 'yuv420p',
       '-movflags', '+faststart',
-      ...(canCopyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k']),
+      '-c:a', 'aac',
+      '-b:a', '128k',
       outputPath,
     ];
 
