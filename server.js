@@ -3,8 +3,13 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import axios from 'axios';
+import multer from 'multer';
+import ffmpegPath from 'ffmpeg-static';
+import { spawn } from 'node:child_process';
+import { createReadStream } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { stat, readdir, rm } from 'node:fs/promises';
+import { stat, readdir, rm, mkdtemp } from 'node:fs/promises';
 import { detectPlatform } from './server/platforms.js';
 import { getDouyinInfo } from './server/douyin.js';
 import {
@@ -74,6 +79,152 @@ const downloadLimiter = rateLimit({
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, activeDownloads: downloadSlots.active });
+});
+
+// ---- Video sharpening via real ffmpeg (offline CFR encode, zero permanent storage) ----
+
+const MAX_VIDEO_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB limit (safe for Render Free)
+const SHARPEN_PRESETS = {
+  '1080p': { maxEdge: 1920, unsharp: '5:5:0.75:5:5:0.0', crf: '20' },
+  '2k': { maxEdge: 2560, unsharp: '5:5:1.0:5:5:0.0', crf: '21' },
+  '4k': { maxEdge: 3840, unsharp: '5:5:1.25:5:5:0.0', crf: '22' },
+};
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      mkdtemp(path.join(tmpdir(), 'videosave-sharpen-'))
+        .then((dir) => cb(null, dir))
+        .catch((err) => cb(err));
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 10) || '.mp4';
+      cb(null, `input${ext}`);
+    },
+  }),
+  limits: { fileSize: MAX_VIDEO_UPLOAD_BYTES },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype && file.mimetype.startsWith('video/')) {
+      return cb(null, true);
+    }
+    return cb(new Error('Only video files are allowed'));
+  },
+});
+
+function runFfmpegSharpen(inputPath, outputPath, preset, onSpawn) {
+  return new Promise((resolve, reject) => {
+    const bin = ffmpegPath || 'ffmpeg';
+    // Keep orientation and aspect ratio; never downscale; always produce even dimensions for H.264 yuv420p
+    const filter = `scale='if(gte(iw,ih),max(iw,${preset.maxEdge}),-2)':'if(gte(iw,ih),-2,max(ih,${preset.maxEdge}))':flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2,unsharp=${preset.unsharp}`;
+    const args = [
+      '-y',
+      '-i', inputPath,
+      '-vf', filter,
+      '-c:v', 'libx264',
+      '-preset', IS_PROD ? 'ultrafast' : 'veryfast',
+      '-threads', IS_PROD ? '1' : '0',
+      '-crf', preset.crf,
+      '-pix_fmt', 'yuv420p',
+      '-movflags', '+faststart',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      outputPath,
+    ];
+
+    const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    if (onSpawn) onSpawn(child);
+
+    let stderrTail = '';
+    child.stderr.on('data', (chunk) => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-1500);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited with code ${code}: ${stderrTail.trim()}`));
+    });
+  });
+}
+
+app.post('/api/sharpen-video', downloadLimiter, (req, res) => {
+  upload.single('video')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      const msg = uploadErr.code === 'LIMIT_FILE_SIZE'
+        ? 'Video vượt quá giới hạn 50 MB.'
+        : (uploadErr.message || 'Tải lên video thất bại.');
+      return res.status(400).json({ error: msg });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'Vui lòng chọn file video.' });
+    }
+
+    const modeKey = typeof req.body?.mode === 'string' && SHARPEN_PRESETS[req.body.mode]
+      ? req.body.mode
+      : '1080p';
+    const preset = SHARPEN_PRESETS[modeKey];
+    const tmpDir = path.dirname(req.file.path);
+    const inputPath = req.file.path;
+    const outputPath = path.join(tmpDir, 'output.mp4');
+    const baseName = path.basename(req.file.originalname || 'video', path.extname(req.file.originalname || ''));
+    const outName = sanitizeFilename(`${baseName}_${modeKey}.mp4`);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+    };
+
+    let ffmpegChild = null;
+    let clientClosed = false;
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        if (ffmpegChild && !ffmpegChild.killed) {
+          killProcessTree(ffmpegChild).catch(() => {});
+        }
+        cleanup();
+      }
+    });
+
+    const jobId = `sharpen-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    jobs.set(jobId, { phase: 'queued' });
+    let slotAcquired = false;
+    try {
+      await acquireSlot(jobId);
+      slotAcquired = true;
+      if (clientClosed) return;
+
+      await runFfmpegSharpen(inputPath, outputPath, preset, (child) => { ffmpegChild = child; });
+      if (clientClosed) return;
+
+      const fileStat = await stat(outputPath);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
+      res.setHeader('Content-Length', fileStat.size);
+
+      const stream = createReadStream(outputPath);
+      stream.on('error', (err) => {
+        console.error('Sharpen stream failed:', err.message);
+        cleanup();
+        if (res.headersSent) res.destroy();
+        else res.status(500).json({ error: 'Không thể gửi video đã xử lý.' });
+      });
+      res.on('close', cleanup);
+      stream.pipe(res);
+    } catch (error) {
+      console.error('Error sharpening video:', error.message);
+      cleanup();
+      if (!res.headersSent && !clientClosed) {
+        res.status(500).json({
+          error: IS_PROD ? 'Xử lý video thất bại. Hãy thử video ngắn hơn hoặc chế độ 1080p.' : error.message,
+        });
+      }
+    } finally {
+      if (slotAcquired) downloadSlots.active--;
+      jobs.delete(jobId);
+    }
+  });
 });
 
 // ---- Download job tracking (SSE progress + simple FIFO queue) ----
