@@ -308,6 +308,114 @@ async function acquireSlot(jobId) {
   }
 }
 
+const ALLOWED_MP3_BITRATES = new Set(['128', '192', '320']);
+
+function runFfmpegToMp3(inputPath, outputPath, bitrate, onSpawn) {
+  return new Promise((resolve, reject) => {
+    const bin = ffmpegPath || 'ffmpeg';
+    const args = [
+      '-y',
+      '-i', inputPath,
+      '-vn',
+      '-c:a', 'libmp3lame',
+      '-b:a', `${bitrate}k`,
+      outputPath,
+    ];
+
+    const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    if (onSpawn) onSpawn(child);
+
+    let stderrTail = '';
+    child.stderr.on('data', (chunk) => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-1500);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg mp3 exited with code ${code}: ${stderrTail.trim()}`));
+    });
+  });
+}
+
+app.post('/api/convert-mp3', downloadLimiter, (req, res) => {
+  upload.single('video')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      const msg = uploadErr.code === 'LIMIT_FILE_SIZE'
+        ? 'Video vượt quá giới hạn 50 MB.'
+        : (uploadErr.message || 'Tải lên video thất bại.');
+      return res.status(400).json({ error: msg });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'Vui lòng chọn file video.' });
+    }
+
+    const rawBitrate = typeof req.body?.bitrate === 'string' ? req.body.bitrate : '192';
+    const bitrate = ALLOWED_MP3_BITRATES.has(rawBitrate) ? rawBitrate : '192';
+    const tmpDir = path.dirname(req.file.path);
+    const inputPath = req.file.path;
+    const outputPath = path.join(tmpDir, 'output.mp3');
+    const baseName = path.basename(req.file.originalname || 'audio', path.extname(req.file.originalname || ''));
+    const outName = sanitizeFilename(`${baseName}.mp3`);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+    };
+
+    let ffmpegChild = null;
+    let clientClosed = false;
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        if (ffmpegChild && !ffmpegChild.killed) {
+          killProcessTree(ffmpegChild).catch(() => {});
+        }
+        cleanup();
+      }
+    });
+
+    const jobId = `mp3-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    jobs.set(jobId, { phase: 'queued' });
+    let slotAcquired = false;
+    try {
+      await acquireSlot(jobId);
+      slotAcquired = true;
+      if (clientClosed) return;
+
+      await runFfmpegToMp3(inputPath, outputPath, bitrate, (child) => { ffmpegChild = child; });
+      if (clientClosed) return;
+
+      const fileStat = await stat(outputPath);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
+      res.setHeader('Content-Length', fileStat.size);
+
+      const stream = createReadStream(outputPath);
+      stream.on('error', (err) => {
+        console.error('MP3 stream failed:', err.message);
+        cleanup();
+        if (res.headersSent) res.destroy();
+        else res.status(500).json({ error: 'Không thể gửi file MP3.' });
+      });
+      res.on('close', cleanup);
+      stream.pipe(res);
+    } catch (error) {
+      console.error('Error converting to MP3:', error.message);
+      cleanup();
+      if (!res.headersSent && !clientClosed) {
+        res.status(500).json({
+          error: IS_PROD ? 'Chuyển đổi MP3 thất bại. Vui lòng thử video khác.' : error.message,
+        });
+      }
+    } finally {
+      if (slotAcquired) downloadSlots.active--;
+      jobs.delete(jobId);
+    }
+  });
+});
+
 // Get video info from any supported platform URL
 app.post('/api/video-info', infoLimiter, async (req, res) => {
   const { url } = req.body;
