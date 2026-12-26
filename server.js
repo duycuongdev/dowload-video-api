@@ -481,6 +481,13 @@ async function fetchTikwmInfo(url) {
     return `${TIKWM_ORIGIN}${path.startsWith('/') ? '' : '/'}${path}`;
   };
 
+  const playUrl = formatUrl(videoData.play);
+  const hdUrl = formatUrl(videoData.hdplay);
+  const playSize = Number(videoData.size) || 0;
+  const hdSize = Number(videoData.hd_size) || 0;
+  // Pick the higher-bitrate (larger) stream: tikwm's hdplay is sometimes a heavily compressed HEVC file.
+  const bestUrl = playUrl && playSize > hdSize ? playUrl : (hdUrl || playUrl);
+
   return {
     id: videoData.id,
     title: videoData.title,
@@ -498,8 +505,8 @@ async function fetchTikwmInfo(url) {
     },
     cover: formatUrl(videoData.cover),
     // Video URLs
-    videoUrl: formatUrl(videoData.play),
-    hdVideoUrl: formatUrl(videoData.hdplay),
+    videoUrl: playUrl,
+    hdVideoUrl: bestUrl,
     wmVideoUrl: formatUrl(videoData.wmplay),
     // Photo slideshow (when the post is images only)
     images: videoData.images?.map(formatUrl) || [],
