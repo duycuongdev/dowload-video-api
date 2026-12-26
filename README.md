@@ -14,6 +14,7 @@ API backend cho **VideoSave** — trích xuất/tải video đa nền tảng b�
 - `GET /api/progress/:jobId` — Tiến trình tải thời gian thực (SSE).
 - `POST /api/cancel/:jobId` — Hủy tác vụ tải đang chờ/chạy.
 - `POST /api/sharpen-video` — Nâng cấp và làm nét video (`1080p`, `2k`, `4k`) bằng `ffmpeg` (`scale=lanczos` + `unsharp=5:5`, xuất MP4 `H.264 yuv420p`, giới hạn `50 MB`).
+- `POST /api/convert-mp3` — Tách âm thanh MP3 (`128 / 192 / 320 kbps`, mặc định FE dùng `320 kbps`) từ video bằng `ffmpeg` (giới hạn `50 MB`).
 
 ## Quyền riêng tư & Bảo mật
 - Không lưu trữ file lâu dài, không dùng database. Thư mục tạm (`os.tmpdir()`) được xóa sạch ngay sau khi gửi xong hoặc hủy/lỗi.
